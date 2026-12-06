@@ -31,7 +31,13 @@ class DataConfig(BaseModel):
     """Number of workers for parallel processing"""
 
     working_dir: Path = Path(".")
-    """Working directory for auxiliary files (e.g. sqlite database, metadata)"""
+    """Working directory for auxiliary files such as the SQLite database and metadata.
+
+    For SQLite, use a writable directory with enough disk space. On a cluster,
+    a shared filesystem can cause SQLite I/O or locking errors even if file
+    creation succeeds. Set ``config.data_config.working_dir`` to a directory
+    on node-local storage if all workers run on the same node.
+    """
 
     database_file_name: str = "data.db"
     """Database name, used for sqlite databases, by default: `data.db`"""
