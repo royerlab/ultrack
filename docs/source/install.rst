@@ -55,6 +55,13 @@ Install the additional packages for GPU acceleration (Linux and Windows only):
 
 See the `PyTorch website <https://pytorch.org/get-started/locally/>`_ for the full list of CUDA builds.
 
+To use optional PyTorch acceleration in the napari plugin, install PyTorch in
+the same Python environment that runs napari. A separate virtual environment
+cannot repair missing or incompatible PyTorch DLLs in the standalone app on
+Windows. If needed, install napari and ultrack together using the
+`napari installation guide <https://napari.org/stable/getting_started/installation.html>`_,
+then verify that ``python -c "import torch"`` succeeds there before starting napari.
+
 .. _gurobi_install:
 
 Gurobi setup

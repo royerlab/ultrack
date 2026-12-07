@@ -39,6 +39,9 @@ try:
 except (ModuleNotFoundError, ImportError):
     LOG.info("torch not found.")
     th = None
+except OSError as error:
+    LOG.warning("Optional torch acceleration is unavailable: %s", error)
+    th = None
 
 
 CUPY_MODULES = {
