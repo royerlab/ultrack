@@ -51,7 +51,10 @@ def track(
     contours : Optional[ArrayLike], optional
         Contours array of shape (T, (Z), Y, X), by default None
     images : Sequence[ArrayLike]
-        Optinal sequence of images (T, (Z), Y, X) for color space filtering.
+        Optional sequence of images for color filtering. Each item is a
+        single-channel array with shape ``(T, Y, X)`` or ``(T, Z, Y, X)``,
+        matching the time and spatial dimensions of the tracking input.
+        Pass ``images=[image]`` for one channel or pass one array per channel.
     scale : Sequence[float]
         Optional scaling for nodes' distances.
     vector_field : Union[ArrayLike, Sequence[ArrayLike]]
