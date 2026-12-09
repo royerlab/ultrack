@@ -36,6 +36,7 @@ class GenericAnnotationWidget(GenericDataWidget):
         self._next_btn = PushButton(text="Next")
         self._prev_btn = PushButton(text="Prev")
         self._confirm_btn = PushButton(text="Confirm", enabled=False)
+        self._annot_w = ComboBox(label="Annot.", choices=annot_opts)
 
         super().__init__(viewer, label)
 
@@ -45,7 +46,6 @@ class GenericAnnotationWidget(GenericDataWidget):
         self._prev_btn.changed.connect(self._on_prev)
         self.append(self._prev_btn)
 
-        self._annot_w = ComboBox(label="Annot.", choices=annot_opts)
         self.append(self._annot_w)
 
         self._confirm_btn.changed.connect(self._on_confirm)
