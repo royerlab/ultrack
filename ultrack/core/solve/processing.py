@@ -1,7 +1,7 @@
 import logging
 from concurrent.futures import as_completed
 from concurrent.futures.process import BrokenProcessPool
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import pandas as pd
 import sqlalchemy as sqla
@@ -19,9 +19,9 @@ def _solve_window(
     index: int,
     use_annotations: bool,
     use_ground_truth_match: bool,
-) -> Tuple[int, pd.DataFrame]:
-    """A window built and solved as ``SQLTracking.__call__`` does, its solution returned, not
-    written (the process that started this worker writes it)."""
+) -> Tuple[int, pd.DataFrame, Any]:
+    """A window built and solved as ``SQLTracking.__call__`` does, its solution and layout
+    returned, not written (the process that started this worker writes it)."""
     tracker = SQLTracking(config)
     tracker.construct_model(index)
     if use_annotations:
@@ -29,7 +29,7 @@ def _solve_window(
     elif use_ground_truth_match:
         tracker.fix_ground_truth_matches(index)
     tracker.solve()
-    return index, tracker.solver.solution()
+    return index, tracker.solver.solution(), tracker._layout
 
 
 def window_nodes(config: MainConfig, tracker: SQLTracking) -> list:
@@ -89,7 +89,8 @@ def _solve_windows(
                     for index in range(parity, tracker.num_batches, 2)
                 ]
                 for future in as_completed(futures):
-                    index, solution = future.result()
+                    index, solution, layout = future.result()
+                    tracker._layout = layout  # the window committed as it was solved
                     tracker.add_solution(index, solution=solution, timeout=600)
                     LOG.info(f"Solved window {index} of {tracker.num_batches}")
     except BrokenProcessPool:
