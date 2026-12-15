@@ -2,7 +2,7 @@ import logging
 import os
 import pickle
 from contextlib import nullcontext
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 
 import fasteners
 import numpy as np
@@ -418,6 +418,8 @@ def segment(
     insertion_throttle_rate: int = 50,
     images: Optional[ArrayLike] = None,
     properties: Optional[List[str]] = None,
+    inserted: Optional[Callable[[int], None]] = None,
+    lock: Any = None,
 ) -> None:
     """Add candidate segmentation (nodes) from `foreground` and `edge` to database.
 
@@ -443,6 +445,12 @@ def segment(
         Channel and Z dimensions are optional.
     properties : Optional[List[str]], optional
         List of properties to compute for each segment, see skimage.measure.regionprops documentation.
+    inserted : Optional[Callable[[int], None]], optional
+        Called with each time point once its nodes are in the database (from a thread of this
+        process; for every time point at the end when segmenting frame by frame in workers).
+    lock : optional
+        Held while a frame's nodes are inserted (parallel segmentation only), e.g. the write lock
+        of linking running alongside.
     """
     LOG.info(f"Adding nodes with SegmentationConfig:\n{config.segmentation_config}")
 
@@ -492,6 +500,8 @@ def segment(
             config.segmentation_config,
             config.data_config.database_path,
             max_segments_per_time,
+            inserted=inserted,
+            lock=lock,
         )
         return
 
@@ -515,6 +525,10 @@ def segment(
             config.segmentation_config.n_workers,
             desc="Adding nodes to database",
         )
+
+    if inserted is not None:
+        for t in time_points:
+            inserted(t)
 
 
 def get_nodes_features(

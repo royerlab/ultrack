@@ -1,7 +1,7 @@
 import logging
 import warnings
 from contextlib import nullcontext
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import fasteners
 import numpy as np
@@ -64,17 +64,9 @@ def _chunked_frame(
     return frame
 
 
-def _compute_features(
-    time: int,
-    nodes: List[Node],
-    images: Sequence[ArrayLike],
-    feature_funcs: List[Callable[[Node, ArrayLike], ArrayLike]],
-) -> List[ArrayLike]:
-    """Compute mean intensity for each node.
-
-    Chunked images (zarr arrays) are read only in the chunks the nodes' bounding boxes touch,
-    instead of whole frames; the features are the same.
-    """
+def _frames(time: int, nodes: List[Node], images: Sequence[ArrayLike]) -> ArrayLike:
+    """The images at `time` as one (..., C) array: chunked images (zarr arrays) read only in the
+    chunks the nodes' bounding boxes touch, instead of whole frames; the same values."""
     chunks = [frame_chunks(image) for image in images]
     if all(c is not None for c in chunks):
         frames = _Channels(
@@ -89,7 +81,63 @@ def _compute_features(
             axis=-1,
         )
     LOG.info(f"Image with shape {frames.shape}")
+    return frames
 
+
+_FEATURES: Dict[int, tuple] = {}
+"""Per time, (node ids, intensity means, intensity standard deviations) of its nodes
+(`node_features`), set for a pair by linking during segmentation: each time is in two pairs, and
+its features are computed once for both."""
+
+
+def node_features(
+    time: int, nodes: List[Node], images: Sequence[ArrayLike]
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(ids, means, standard deviations) of `nodes` at `time`, as ``Node.intensity_mean`` and
+    ``Node.intensity_std`` compute them, from one gather of each node's voxels for both."""
+    frames = _frames(time, nodes, images)
+    means, stds = [], []
+    for node in nodes:
+        voxels = frames[node.mask_indices()]
+        means.append(np.mean(voxels, axis=0))
+        stds.append(voxels.std(axis=0))
+    empty = np.empty((0, len(images)))
+    return (
+        np.array([node.id for node in nodes], dtype=np.int64),
+        np.stack(means) if means else empty,
+        np.stack(stds) if stds else empty,
+    )
+
+
+def _held_features(
+    time: int, nodes: List[Node], feature_funcs: List[Callable]
+) -> Optional[List[ArrayLike]]:
+    """The features of `_FEATURES` at `time` for `nodes`, in their order; None if not held."""
+    held = _FEATURES.get(time)
+    columns = {Node.intensity_mean: 1, Node.intensity_std: 2}
+    if held is None or not all(func in columns for func in feature_funcs):
+        return None
+    where = {int(i): k for k, i in enumerate(held[0])}
+    rows = np.array([where[node.id] for node in nodes], dtype=np.int64)
+    return [held[columns[func]][rows] for func in feature_funcs]
+
+
+def _compute_features(
+    time: int,
+    nodes: List[Node],
+    images: Sequence[ArrayLike],
+    feature_funcs: List[Callable[[Node, ArrayLike], ArrayLike]],
+) -> List[ArrayLike]:
+    """Compute mean intensity for each node.
+
+    Taken from `_FEATURES` when held there; otherwise chunked images (zarr arrays) are read only
+    in the chunks the nodes' bounding boxes touch, instead of whole frames; the features are the
+    same.
+    """
+    held = _held_features(time, nodes, feature_funcs)
+    if held is not None:
+        return held
+    frames = _frames(time, nodes, images)
     return [
         np.stack([func(node, frames) for node in nodes], axis=0)
         for func in feature_funcs
