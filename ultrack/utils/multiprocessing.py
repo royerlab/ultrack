@@ -125,8 +125,14 @@ class PinnedWorkers:
     def __exit__(self, exc_type, exc, tb) -> None:
         if exc_type is not None:
             self.terminate()
+        # every worker told to exit before any is waited for: a worker takes ~0.8 s to exit
+        # (interpreter finalization), so waiting pool by pool took 26 s for 32 workers, 1.4 s
+        # all at once
         for pool in self._pools:
-            pool.shutdown(wait=exc_type is None, cancel_futures=exc_type is not None)
+            pool.shutdown(wait=False, cancel_futures=exc_type is not None)
+        if exc_type is None:
+            for pool in self._pools:
+                pool.shutdown(wait=True)
 
     def terminate(self) -> None:
         """Kills every worker process."""
