@@ -1,5 +1,8 @@
+import os
 import subprocess
 import sys
+
+import pytest
 
 from ultrack.utils.multiprocessing import multiprocessing_apply
 
@@ -39,3 +42,28 @@ def test_multiprocessing_apply_fails_when_a_worker_is_killed() -> None:
     )
     assert done.returncode == 0, done.stderr
     assert "A worker process died during 'linking' (2 workers)" in done.stdout
+
+
+def _affinity(_: int) -> list:
+    import os
+
+    return sorted(os.sched_getaffinity(0))
+
+
+def test_consecutive_runs_and_core_shares() -> None:
+    from ultrack.utils.multiprocessing import _consecutive_runs, core_shares
+
+    assert _consecutive_runs(range(7), 3) == [[0, 1], [2, 3], [4, 5, 6]]
+    shares = core_shares(3)
+    assert len(shares) == 3 and all(shares)
+    cores = sorted({c for share in shares for c in share})
+    assert sum(map(len, shares)) == len(cores) or len(cores) < 3
+
+
+@pytest.mark.skipif(not hasattr(os, "sched_getaffinity"), reason="needs CPU affinity")
+def test_each_worker_runs_on_its_share_of_the_cores() -> None:
+    from ultrack.utils.multiprocessing import core_shares
+
+    seen = multiprocessing_apply(_affinity, list(range(4)), n_workers=2)
+    shares = core_shares(2)
+    assert seen == [shares[0], shares[0], shares[1], shares[1]]
