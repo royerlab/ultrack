@@ -46,6 +46,7 @@ from ultrack.utils.multiprocessing import (
     WorkerDiedError,
     _limit_numba_threads,
     core_shares,
+    prefer_openmp_in_workers,
 )
 
 LOG = logging.getLogger(__name__)
@@ -384,6 +385,7 @@ def segment_frames(
             else os.cpu_count() or 1
         )
         shape = tuple(foreground.shape[1:])
+        prefer_openmp_in_workers()
         spawn = mp.get_context("spawn")
         with (
             ProcessPoolExecutor(
