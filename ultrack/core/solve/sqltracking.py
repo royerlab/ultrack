@@ -9,6 +9,7 @@ import sqlalchemy as sqla
 from sqlalchemy.orm import Session
 
 from ultrack.config.config import MainConfig, TrackingConfig
+from ultrack.config.dataconfig import DatabaseChoices
 from ultrack.core.database import (
     NO_PARENT,
     GTLinkDB,
@@ -412,21 +413,40 @@ class SQLTracking:
         solver.enforce_nodes_solution_value(start_nodes, variable="node", value=True)
         solver.enforce_nodes_solution_value(end_nodes, variable="node", value=True)
 
-    def add_solution(self, index: int = 0) -> None:
+    def add_solution(
+        self,
+        index: int = 0,
+        solution: Optional[pd.DataFrame] = None,
+        timeout: Optional[float] = None,
+    ) -> None:
         """Adds selected nodes to solution in database.
 
         Parameters
         ----------
         index : int
             Batch index, by default 0, which works for single batch tracking.
+        solution : Optional[pd.DataFrame]
+            The window's solution as ``solver.solution()`` gives it, found in another process;
+            by default this tracker's solver's.
+        timeout : Optional[float]
+            Seconds SQLite waits for other connections' locks (windows still reading the
+            database), by default SQLite's own.
         """
-        solution = self.solver.solution()
+        solution = self.solver.solution() if solution is None else solution.copy()
 
         solution["node_id"] = solution.index
 
         start_time, end_time = self._window_limits(index, False)
 
-        engine = sqla.create_engine(self._data_config.database_path)
+        connect_args = {}
+        if (
+            timeout is not None
+            and self._data_config.database == DatabaseChoices.sqlite.value
+        ):
+            connect_args["timeout"] = timeout
+        engine = sqla.create_engine(
+            self._data_config.database_path, connect_args=connect_args
+        )
         with Session(engine) as session:
             general_stmt = (
                 sqla.update(NodeDB)

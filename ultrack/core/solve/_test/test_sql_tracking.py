@@ -138,3 +138,24 @@ def test_annotations_sql_tracking(
     tracks_df_annot, _ = to_tracks_layer(config)
 
     assert len(tracks_df) > len(tracks_df_annot)
+
+
+@pytest.mark.parametrize(
+    "config_content,timelapse_mock_data",
+    [_TEST_PARAMS[0]],
+    indirect=True,
+)
+def test_windows_solved_in_parallel_give_the_serial_solution(
+    linked_database_mock_data: MainConfig,
+) -> None:
+    config = linked_database_mock_data
+    assert SQLTracking(config).num_batches > 1
+    query = f"SELECT id, selected, parent_id FROM {NodeDB.__tablename__} ORDER BY id"
+
+    solve(config, overwrite=True, n_workers=1)
+    serial = pd.read_sql_query(query, con=config.data_config.database_path)
+    solve(config, overwrite=True, n_workers=2)
+    parallel = pd.read_sql_query(query, con=config.data_config.database_path)
+
+    assert serial["selected"].any()
+    pd.testing.assert_frame_equal(parallel, serial)
