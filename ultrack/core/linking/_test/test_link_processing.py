@@ -113,3 +113,54 @@ def test_compute_spatial_neighbors_empty_frame_warns(
             db_path=f"sqlite:///{tmp_path / 'unused.db'}",
             images=[],
         )
+
+
+def test_chunked_frame_gathers_the_voxels_of_a_frame() -> None:
+    from ultrack.core.linking.processing import _ChunkedFrame
+
+    rng = np.random.default_rng(0)
+    image = rng.random((2, 20, 30, 40)).astype(np.float16)
+    frame = _ChunkedFrame(image, 1, (8, 16, 16))
+    frame.read({(a, b, c) for a in range(3) for b in range(2) for c in range(3)})
+    inside = tuple(np.asarray(i) for i in ([1, 2, 7], [3, 4, 15], [0, 15, 9]))
+    across = tuple(rng.integers(0, n, 50) for n in image.shape[1:])
+    empty = tuple(np.array([], int) for _ in range(3))
+    for index in (inside, across, empty):
+        np.testing.assert_array_equal(frame[index], image[1][index])
+
+
+@pytest.mark.parametrize(
+    "config_content",
+    [
+        {"linking.n_workers": 1, "linking.max_distance": 1000},
+        {"linking.n_workers": 3, "linking.max_distance": 1000},
+    ],
+    indirect=True,
+)
+@pytest.mark.parametrize("timelapse_mock_data", [{"length": 4}], indirect=True)
+def test_link_reads_chunked_images_sparsely_with_the_same_links(
+    segmentation_database_mock_data: MainConfig,
+    timelapse_mock_data: Tuple[zarr.Array, zarr.Array, zarr.Array],
+) -> None:
+    config = segmentation_database_mock_data
+    rng = np.random.default_rng(0)
+    values = rng.random(timelapse_mock_data[0].shape).astype(np.float32)
+    whole = np.asarray(values)  # no chunks: read frame by frame
+    chunked = zarr.create_array(
+        store=zarr.storage.MemoryStore(),
+        shape=values.shape,
+        chunks=(1, 16, 16, 16),
+        dtype=values.dtype,
+    )
+    chunked[:] = values
+
+    def _links() -> list:
+        df = pd.read_sql_table(
+            LinkDB.__tablename__, con=config.data_config.database_path
+        )
+        return sorted(df[["source_id", "target_id", "weight"]].itertuples(index=False))
+
+    link(config, images=[whole], scale=(2, 1, 1), overwrite=True)
+    expected = _links()
+    link(config, images=[chunked], scale=(2, 1, 1), overwrite=True)
+    assert len(expected) > 0 and _links() == expected

@@ -1,7 +1,9 @@
+import itertools
 import logging
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import fasteners
 import numpy as np
@@ -29,19 +31,137 @@ logging.getLogger("sqlachemy.engine").setLevel(logging.INFO)
 LOG = logging.getLogger(__name__)
 
 
+def _frame_chunks(image: ArrayLike) -> Optional[Tuple[int, ...]]:
+    """The spatial chunk shape of a chunked (T, (Z), Y, X) image (zarr's ``chunks``), None otherwise."""
+    chunks = getattr(image, "chunks", None)
+    if chunks is None or len(chunks) != image.ndim:
+        return None
+    if not all(isinstance(c, (int, np.integer)) for c in chunks):
+        return None  # dask arrays list every chunk's size per axis
+    return tuple(int(c) for c in chunks[1:])
+
+
+def _touched_chunks(nodes: List[Node], chunk: np.ndarray) -> set:
+    """Indices of the chunks any node's bounding box touches."""
+    ndim = len(chunk)
+    touched = set()
+    for node in nodes:
+        bbox = np.asarray(node.bbox)
+        lo, hi = bbox[:ndim] // chunk, (bbox[ndim:] - 1) // chunk
+        touched.update(itertools.product(*(range(a, b + 1) for a, b in zip(lo, hi))))
+    return touched
+
+
+class _ChunkedFrame:
+    """One frame of a chunked image, read only in the chunks asked for, one array per chunk.
+
+    Indexing with integer index arrays (``frame[node.mask_indices()]``) gathers those voxels, which
+    must lie in chunks already read.
+    """
+
+    def __init__(self, image: ArrayLike, time: int, chunk: Tuple[int, ...]) -> None:
+        self.image, self.time = image, time
+        self.shape = tuple(image.shape[1:])
+        self.chunk = np.asarray(chunk)
+        self.dtype = np.dtype(image.dtype)
+        self.chunks = {}
+
+    def read(self, keys: set) -> None:
+        """Reads the chunks in `keys` not read yet, several at once."""
+        missing = [key for key in keys if key not in self.chunks]
+        if not missing:
+            return
+
+        def _read(key: tuple) -> np.ndarray:
+            start = np.asarray(key) * self.chunk
+            stop = np.minimum(start + self.chunk, self.shape)
+            box = tuple(slice(int(a), int(b)) for a, b in zip(start, stop))
+            return np.asarray(self.image[(self.time, *box)])
+
+        with ThreadPoolExecutor(min(16, len(missing))) as pool:
+            for key, data in zip(missing, pool.map(_read, missing)):
+                self.chunks[key] = data
+
+    def __getitem__(self, index: tuple) -> np.ndarray:
+        coords = np.stack([np.asarray(i) for i in index])
+        keys = coords // self.chunk[:, None]
+        if (
+            keys.shape[1] and (keys == keys[:, :1]).all()
+        ):  # a node in one chunk, as a rule
+            key = tuple(int(k) for k in keys[:, 0])
+            return self.chunks[key][tuple(coords - keys[:, :1] * self.chunk[:, None])]
+        out = np.empty(coords.shape[1], self.dtype)
+        if not coords.shape[1]:
+            return out
+        unique, which = np.unique(keys, axis=1, return_inverse=True)
+        which = which.ravel()
+        for u in range(unique.shape[1]):
+            sel = which == u
+            key = tuple(int(k) for k in unique[:, u])
+            local = coords[:, sel] - unique[:, u : u + 1] * self.chunk[:, None]
+            out[sel] = self.chunks[key][tuple(local)]
+        return out
+
+
+class _Channels:
+    """Frames of several images as one (..., C) array, as `np.stack(frames, axis=-1)` would give,
+    gathered only where indexed."""
+
+    def __init__(self, frames: Sequence[ArrayLike]) -> None:
+        self.frames = frames
+        self.dtype = np.result_type(*(f.dtype for f in frames))
+        self.shape = (*frames[0].shape, len(frames))
+
+    def __getitem__(self, index: tuple) -> np.ndarray:
+        return np.stack(
+            [np.asarray(f[index], dtype=self.dtype) for f in self.frames], axis=-1
+        )
+
+
+_LAST_FRAMES = {}
+"""Per image (by identity), the last chunked frame read: linking reads t + 1 for the pair
+(t, t + 1), then t + 1 again, for the same nodes, for (t + 1, t + 2)."""
+
+
+def _chunked_frame(
+    image: ArrayLike, time: int, chunk: Tuple[int, ...], nodes: List[Node]
+) -> _ChunkedFrame:
+    """`image` at `time`, read in the chunks the nodes touch (kept for the next call)."""
+    last = _LAST_FRAMES.get(id(image))
+    if last is not None and last.image is image and last.time == time:
+        frame = last
+    else:
+        frame = _ChunkedFrame(image, time, chunk)
+        _LAST_FRAMES[id(image)] = frame
+    frame.read(_touched_chunks(nodes, frame.chunk))
+    return frame
+
+
 def _compute_features(
     time: int,
     nodes: List[Node],
     images: Sequence[ArrayLike],
     feature_funcs: List[Callable[[Node, ArrayLike], ArrayLike]],
 ) -> List[ArrayLike]:
-    """Compute mean intensity for each node"""
+    """Compute mean intensity for each node.
 
-    frames = np.stack(
-        [np.asarray(image[time]) for image in images],
-        axis=-1,
-    )
-    LOG.info(f"Image with shape {[f.shape for f in frames]}")
+    Chunked images (zarr arrays) are read only in the chunks the nodes' bounding boxes touch,
+    instead of whole frames; the features are the same.
+    """
+    chunks = [_frame_chunks(image) for image in images]
+    if all(c is not None for c in chunks):
+        frames = _Channels(
+            [
+                _chunked_frame(image, time, chunk, nodes)
+                for image, chunk in zip(images, chunks)
+            ]
+        )
+    else:
+        frames = np.stack(
+            [np.asarray(image[time]) for image in images],
+            axis=-1,
+        )
+    LOG.info(f"Image with shape {frames.shape}")
 
     return [
         np.stack([func(node, frames) for node in nodes], axis=0)
@@ -333,9 +453,15 @@ def link(
             images=images,
             scale=scale,
         )
-        multiprocessing_apply(
-            process, time_points, config.linking_config.n_workers, desc="Linking nodes."
-        )
+        try:
+            multiprocessing_apply(
+                process,
+                time_points,
+                config.linking_config.n_workers,
+                desc="Linking nodes.",
+            )
+        finally:
+            _LAST_FRAMES.clear()
 
 
 def add_links(
