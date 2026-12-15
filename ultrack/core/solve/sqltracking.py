@@ -8,7 +8,7 @@ import pandas as pd
 import sqlalchemy as sqla
 from sqlalchemy.orm import Session
 
-from ultrack.config.config import MainConfig
+from ultrack.config.config import MainConfig, TrackingConfig
 from ultrack.core.database import (
     NO_PARENT,
     GTLinkDB,
@@ -20,11 +20,20 @@ from ultrack.core.database import (
 )
 from ultrack.core.solve.solver import MIPSolver
 from ultrack.core.solve.solver.base_solver import BaseSolver
+from ultrack.core.solve.solver.gurobi_solver import GurobiSolver, gurobi_available
 
 logging.basicConfig()
 logging.getLogger("sqlachemy.engine").setLevel(logging.INFO)
 
 LOG = logging.getLogger(__name__)
+
+
+def solver_class(config: TrackingConfig) -> type:
+    """`GurobiSolver` when Gurobi is chosen or the choice is left open (`solver_name` "GUROBI" or "")
+    and it is licensed, `MIPSolver` (python-mip, which falls back to CBC) otherwise."""
+    if config.solver_name in ("", "GUROBI") and gurobi_available():
+        return GurobiSolver
+    return MIPSolver
 
 
 class SQLTracking:
@@ -44,7 +53,7 @@ class SQLTracking:
 
         self._tracking_config = config.tracking_config
         self._data_config = config.data_config
-        self._solver: Optional[MIPSolver] = None
+        self._solver: Optional[BaseSolver] = None
 
         self._max_t = maximum_time_from_database(self._data_config)
         if self._tracking_config.window_size is None:
@@ -70,7 +79,7 @@ class SQLTracking:
                 f"Invalid index {index}, expected between [0, {self.num_batches})."
             )
 
-        solver = MIPSolver(self._tracking_config)
+        solver = solver_class(self._tracking_config)(self._tracking_config)
 
         print(f"Solving ILP batch {index}")
         print("Constructing ILP ...")
@@ -86,7 +95,7 @@ class SQLTracking:
         self._solver = solver
 
     @property
-    def solver(self) -> MIPSolver:
+    def solver(self) -> BaseSolver:
         if self._solver is None:
             raise ValueError("`construct_model` must be called first.")
         return self._solver

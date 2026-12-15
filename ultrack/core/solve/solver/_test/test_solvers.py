@@ -3,8 +3,20 @@ import pandas as pd
 import pytest
 
 from ultrack.config.config import MainConfig
+from ultrack.core.solve.solver.gurobi_solver import GurobiSolver, gurobi_available
 from ultrack.core.solve.solver.mip_solver import MIPSolver
-from ultrack.core.solve.sqltracking import _check_inside_border
+from ultrack.core.solve.sqltracking import SQLTracking, _check_inside_border
+
+SOLVERS = pytest.mark.parametrize(
+    "solver_type",
+    [
+        MIPSolver,
+        pytest.param(
+            GurobiSolver,
+            marks=pytest.mark.skipif(not gurobi_available(), reason="needs Gurobi"),
+        ),
+    ],
+)
 
 
 @pytest.mark.parametrize(
@@ -20,7 +32,8 @@ from ultrack.core.solve.sqltracking import _check_inside_border
     ],
     indirect=True,
 )
-def test_solvers_optimize(config_instance: MainConfig) -> None:
+@SOLVERS
+def test_solvers_optimize(config_instance: MainConfig, solver_type: type) -> None:
     """
     This demo builds a very simple graph with 7 nodes and a single overlap constraint (2,5)
     and a two possible divisions on 2 and 6.
@@ -45,7 +58,7 @@ def test_solvers_optimize(config_instance: MainConfig) -> None:
 
     Result: 0.5 + 0.5 + 1.0 + 0.7 - division_weight
     """
-    solver = MIPSolver(config_instance.tracking_config)
+    solver = solver_type(config_instance.tracking_config)
 
     nodes = np.array([1, 2, 3, 4, 5, 6, 7])
     is_first = np.array([1, 0, 0, 0, 0, 0, 0], dtype=bool)
@@ -84,7 +97,10 @@ def test_solvers_optimize(config_instance: MainConfig) -> None:
     )
 
 
-def test_fixed_nodes_constraint_solver(config_instance: MainConfig) -> None:
+@SOLVERS
+def test_fixed_nodes_constraint_solver(
+    config_instance: MainConfig, solver_type: type
+) -> None:
     """
     Same graph as before but with a fixed division on node 6.
 
@@ -111,7 +127,7 @@ def test_fixed_nodes_constraint_solver(config_instance: MainConfig) -> None:
 
     Result: 0.5 + 1.0 + 0.7 + 0.9 - division_weight
     """
-    solver = MIPSolver(config_instance.tracking_config)
+    solver = solver_type(config_instance.tracking_config)
 
     nodes = np.array([1, 2, 3, 4, 5, 6, 7])
     is_first = np.array([1, 0, 0, 0, 0, 0, 0], dtype=bool)
@@ -152,7 +168,10 @@ def test_fixed_nodes_constraint_solver(config_instance: MainConfig) -> None:
     )
 
 
-def test_solver_with_node_probabilities(config_instance: MainConfig) -> None:
+@SOLVERS
+def test_solver_with_node_probabilities(
+    config_instance: MainConfig, solver_type: type
+) -> None:
     """
     Edge -C- denotes contraint.
 
@@ -179,7 +198,7 @@ def test_solver_with_node_probabilities(config_instance: MainConfig) -> None:
     Result: 0.3 + 0.7 + 1.0 + 1.0 + 1.0 + 1.0 +
             0.5 + 0.5 + 0.5 + 1.0 + 0.7 - division_weight
     """
-    solver = MIPSolver(config_instance.tracking_config)
+    solver = solver_type(config_instance.tracking_config)
 
     nodes = np.array([1, 2, 3, 4, 5, 6, 7])
     nodes_probs = np.array([0.3, 0.7, 1.0, 1.0, 0.5, 1.0, 1.0])
@@ -221,7 +240,10 @@ def test_solver_with_node_probabilities(config_instance: MainConfig) -> None:
     )
 
 
-def test_fixed_edges_constraint_solver(config_instance: MainConfig) -> None:
+@SOLVERS
+def test_fixed_edges_constraint_solver(
+    config_instance: MainConfig, solver_type: type
+) -> None:
     """
     Same graph as before but with a fixed division on node 6.
 
@@ -248,7 +270,7 @@ def test_fixed_edges_constraint_solver(config_instance: MainConfig) -> None:
 
     Result: 0.5 + 1.0 + 0.9
     """
-    solver = MIPSolver(config_instance.tracking_config)
+    solver = solver_type(config_instance.tracking_config)
 
     nodes = np.array([1, 2, 3, 4, 5, 6, 7])
     is_first = np.array([1, 0, 0, 0, 0, 0, 0], dtype=bool)
@@ -354,3 +376,72 @@ def test_add_nodes_with_is_border(config_instance: MainConfig):
                 solver._disappearances[idx].obj
                 == config_instance.tracking_config.disappear_weight
             )
+
+
+def _mip_rows(model) -> tuple:
+    """A python-mip model as arrays: objective, and per row its sorted (column, coefficient) pairs, sense and rhs."""
+    objective = np.array([var.obj for var in model.vars])
+    rows = [
+        (
+            sorted((v.idx, c) for v, c in constr.expr.expr.items()),
+            constr.expr.sense,
+            -constr.expr.const,
+        )
+        for constr in model.constrs
+    ]
+    return objective, rows
+
+
+def _construct(tracker: SQLTracking, solver) -> None:
+    """`SQLTracking.construct_model`'s steps with a given solver."""
+    tracker._add_nodes(solver=solver, index=0)
+    tracker._add_edges(solver=solver, index=0)
+    solver.set_standard_constraints()
+    tracker._add_overlap_constraints(solver=solver, index=0)
+    tracker._add_boundary_constraints(solver=solver, index=0)
+
+
+def test_gurobi_solver_builds_the_mip_solvers_model(
+    linked_database_mock_data: MainConfig,
+) -> None:
+    config = linked_database_mock_data
+    tracker = SQLTracking(config)
+    mip_solver = MIPSolver(config.tracking_config)
+    bulk = GurobiSolver(config.tracking_config)
+    for solver in (mip_solver, bulk):
+        _construct(tracker, solver)
+        indices = solver._backward_map[:3]
+        solver.enforce_nodes_solution_value(indices, "appear", True)
+        solver.set_nodes_sum(indices, 2)
+        edges = solver._edges_df.iloc[:2]
+        solver.enforce_edges_solution_value(
+            solver._backward_map[edges["sources"].to_numpy()],
+            solver._backward_map[edges["targets"].to_numpy()],
+            False,
+        )
+
+    objective, rows = _mip_rows(mip_solver._model)
+    matrix, senses, rhs = bulk._matrix()
+    np.testing.assert_array_equal(np.concatenate(bulk._objective), objective)
+    assert matrix.shape[0] == len(rows) > 0
+    for i, (pairs, sense, value) in enumerate(rows):
+        row = matrix.getrow(i)
+        assert sorted(zip(row.indices.tolist(), row.data.tolist())) == pairs
+        assert senses[i] == sense and rhs[i] == value
+
+
+@pytest.mark.skipif(not gurobi_available(), reason="needs Gurobi")
+def test_gurobi_solver_finds_the_mip_solvers_solution(
+    linked_database_mock_data: MainConfig,
+) -> None:
+    config = linked_database_mock_data
+    config.tracking_config.solver_name = "GUROBI"
+    solutions = []
+    for solver_type in (MIPSolver, GurobiSolver):
+        solver = solver_type(config.tracking_config)
+        _construct(SQLTracking(config), solver)
+        objective = solver.optimize()
+        solutions.append((objective, solver.solution().sort_index()))
+    (mip_objective, mip_solution), (objective, solution) = solutions
+    assert objective == pytest.approx(mip_objective)
+    pd.testing.assert_frame_equal(solution, mip_solution)
