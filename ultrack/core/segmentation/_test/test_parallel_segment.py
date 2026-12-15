@@ -23,9 +23,7 @@ from ultrack.core.segmentation.parallel import (
 )
 
 
-def _frames(
-    seed: int, dtype: np.dtype, length: int = 3, chunks: tuple = ()
-) -> tuple:
+def _frames(seed: int, dtype: np.dtype, length: int = 3, chunks: tuple = ()) -> tuple:
     """Blobby foreground (with large components, to be split, and small ones, to be removed) and
     contours (chunked as `chunks`, whole frames by default)."""
     rng = np.random.default_rng(seed)
@@ -104,7 +102,9 @@ def test_parallel_segmentation_adds_the_rows_of_the_per_frame_one(
 
 
 @pytest.mark.parametrize("node_id", [7, 2**16, 1_000_123, 2**31 - 1, 2**31, 2**40])
-def test_a_node_pickled_with_a_placeholder_gets_the_bytes_of_its_id(node_id: int) -> None:
+def test_a_node_pickled_with_a_placeholder_gets_the_bytes_of_its_id(
+    node_id: int,
+) -> None:
     mask = np.ones((2, 3, 3), dtype=bool)
     mask[0, 0, 0] = False
     node = Node.from_mask(time=2, mask=mask, bbox=np.array([1, 2, 1, 3, 5, 4]))

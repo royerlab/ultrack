@@ -32,7 +32,8 @@ def test_chunked_frame_copies_a_box_from_the_chunks_it_touches() -> None:
     )
     frame = ChunkedFrame(image, 1, chunk)
     frame.read(touched_chunks(boxes, frame.chunk))
-    assert len(frame.chunks) == 2 * 2 * 3 + 1  # the second box lies in a chunk the first touches
+    # the second box lies in a chunk the first touches
+    assert len(frame.chunks) == 2 * 2 * 3 + 1
     for z0, y0, x0, z1, y1, x1 in boxes:
         box = (slice(z0, z1), slice(y0, y1), slice(x0, x1))
         np.testing.assert_array_equal(frame[box], image[1][box])

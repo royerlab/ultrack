@@ -460,7 +460,8 @@ def test_a_model_solved_in_pieces_is_feasible_and_as_good_as_whole(
     linked_database_mock_data: MainConfig,
 ) -> None:
     """Two copies of a model side by side, two independent pieces at least: solved as groups
-    of pieces, a solution meeting every row, its objective within the gap of the optimum."""
+    of pieces, a solution meeting every row, its objective within the gap of the optimum.
+    """
     import gurobipy as gp
     import scipy.sparse as sp
     from gurobipy import GRB

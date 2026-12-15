@@ -94,7 +94,8 @@ def node_features(
     time: int, nodes: List[Node], images: Sequence[ArrayLike]
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """(ids, means, standard deviations) of `nodes` at `time`, as ``Node.intensity_mean`` and
-    ``Node.intensity_std`` compute them, from one gather of each node's voxels for both."""
+    ``Node.intensity_std`` compute them, from one gather of each node's voxels for both.
+    """
     frames = _frames(time, nodes, images)
     means, stds = [], []
     for node in nodes:

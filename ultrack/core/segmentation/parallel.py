@@ -196,7 +196,8 @@ _BININT = b"J"
 
 def _pickled(node: Any) -> Tuple[Any, int]:
     """`node` pickled with `_PLACEHOLDER` as its id, and where the id's four bytes are (see
-    `_with_id`); the node itself and -1 when the placeholder is not found exactly once."""
+    `_with_id`); the node itself and -1 when the placeholder is not found exactly once.
+    """
     node.id = _PLACEHOLDER
     data = pickle.dumps(node)  # pickling to reduce memory usage
     mark = _BININT + struct.pack("<i", _PLACEHOLDER)

@@ -49,7 +49,8 @@ def window_nodes(config: MainConfig, tracker: SQLTracking) -> list:
 def _window_workers(config: MainConfig, tracker: SQLTracking) -> int:
     """Windows solved at once: no more than a round's windows, one per 8 cores (Gurobi on 8
     threads finds the solution it finds on 32, about as fast: its presolve is serial), and no
-    more than 70% of the available memory holds at ~100 kB a node of the largest window."""
+    more than 70% of the available memory holds at ~100 kB a node of the largest window.
+    """
     from ultrack.core.segmentation.parallel import available_memory
 
     shares = core_shares(1)[0]

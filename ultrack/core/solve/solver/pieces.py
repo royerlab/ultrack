@@ -11,7 +11,7 @@ its own bound, so the whole does of the sum of the bounds.
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 import scipy.sparse as sp
@@ -22,7 +22,8 @@ LOG = logging.getLogger(__name__)
 
 def pieces(matrix: sp.csr_matrix) -> Tuple[np.ndarray, np.ndarray]:
     """The independent pieces of a model with constraint `matrix`: the connected components of
-    the graph joining each row to its columns. The component of each column and of each row."""
+    the graph joining each row to its columns. The component of each column and of each row.
+    """
     m, n = matrix.shape
     coo = matrix.tocoo()
     graph = sp.csr_matrix(
@@ -68,9 +69,7 @@ def _solve_group(
             x = model.addMVar(len(columns), vtype=GRB.BINARY, obj=objective[columns])
             model.ModelSense = GRB.MAXIMIZE
             if len(rows):
-                model.addMConstr(
-                    matrix[rows][:, columns], x, senses[rows], rhs[rows]
-                )
+                model.addMConstr(matrix[rows][:, columns], x, senses[rows], rhs[rows])
             model.optimize()
             if not model.SolCount:
                 return model.Status, None, None
