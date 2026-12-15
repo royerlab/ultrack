@@ -1,7 +1,5 @@
-import itertools
 import logging
 import warnings
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from typing import Callable, List, Optional, Sequence, Tuple
 
@@ -19,6 +17,7 @@ from ultrack.core.database import LinkDB, NodeDB, maximum_time_from_database
 from ultrack.core.linking.utils import clear_linking_data
 from ultrack.core.segmentation.node import Node
 from ultrack.utils.array import check_array_chunk
+from ultrack.utils.chunks import ChunkedFrame, frame_chunks, touched_chunks
 from ultrack.utils.multiprocessing import (
     batch_index_range,
     multiprocessing_apply,
@@ -29,78 +28,6 @@ logging.basicConfig()
 logging.getLogger("sqlachemy.engine").setLevel(logging.INFO)
 
 LOG = logging.getLogger(__name__)
-
-
-def _frame_chunks(image: ArrayLike) -> Optional[Tuple[int, ...]]:
-    """The spatial chunk shape of a chunked (T, (Z), Y, X) image (zarr's ``chunks``), None otherwise."""
-    chunks = getattr(image, "chunks", None)
-    if chunks is None or len(chunks) != image.ndim:
-        return None
-    if not all(isinstance(c, (int, np.integer)) for c in chunks):
-        return None  # dask arrays list every chunk's size per axis
-    return tuple(int(c) for c in chunks[1:])
-
-
-def _touched_chunks(nodes: List[Node], chunk: np.ndarray) -> set:
-    """Indices of the chunks any node's bounding box touches."""
-    ndim = len(chunk)
-    touched = set()
-    for node in nodes:
-        bbox = np.asarray(node.bbox)
-        lo, hi = bbox[:ndim] // chunk, (bbox[ndim:] - 1) // chunk
-        touched.update(itertools.product(*(range(a, b + 1) for a, b in zip(lo, hi))))
-    return touched
-
-
-class _ChunkedFrame:
-    """One frame of a chunked image, read only in the chunks asked for, one array per chunk.
-
-    Indexing with integer index arrays (``frame[node.mask_indices()]``) gathers those voxels, which
-    must lie in chunks already read.
-    """
-
-    def __init__(self, image: ArrayLike, time: int, chunk: Tuple[int, ...]) -> None:
-        self.image, self.time = image, time
-        self.shape = tuple(image.shape[1:])
-        self.chunk = np.asarray(chunk)
-        self.dtype = np.dtype(image.dtype)
-        self.chunks = {}
-
-    def read(self, keys: set) -> None:
-        """Reads the chunks in `keys` not read yet, several at once."""
-        missing = [key for key in keys if key not in self.chunks]
-        if not missing:
-            return
-
-        def _read(key: tuple) -> np.ndarray:
-            start = np.asarray(key) * self.chunk
-            stop = np.minimum(start + self.chunk, self.shape)
-            box = tuple(slice(int(a), int(b)) for a, b in zip(start, stop))
-            return np.asarray(self.image[(self.time, *box)])
-
-        with ThreadPoolExecutor(min(16, len(missing))) as pool:
-            for key, data in zip(missing, pool.map(_read, missing)):
-                self.chunks[key] = data
-
-    def __getitem__(self, index: tuple) -> np.ndarray:
-        coords = np.stack([np.asarray(i) for i in index])
-        keys = coords // self.chunk[:, None]
-        if (
-            keys.shape[1] and (keys == keys[:, :1]).all()
-        ):  # a node in one chunk, as a rule
-            key = tuple(int(k) for k in keys[:, 0])
-            return self.chunks[key][tuple(coords - keys[:, :1] * self.chunk[:, None])]
-        out = np.empty(coords.shape[1], self.dtype)
-        if not coords.shape[1]:
-            return out
-        unique, which = np.unique(keys, axis=1, return_inverse=True)
-        which = which.ravel()
-        for u in range(unique.shape[1]):
-            sel = which == u
-            key = tuple(int(k) for k in unique[:, u])
-            local = coords[:, sel] - unique[:, u : u + 1] * self.chunk[:, None]
-            out[sel] = self.chunks[key][tuple(local)]
-        return out
 
 
 class _Channels:
@@ -125,15 +52,15 @@ _LAST_FRAMES = {}
 
 def _chunked_frame(
     image: ArrayLike, time: int, chunk: Tuple[int, ...], nodes: List[Node]
-) -> _ChunkedFrame:
+) -> ChunkedFrame:
     """`image` at `time`, read in the chunks the nodes touch (kept for the next call)."""
     last = _LAST_FRAMES.get(id(image))
     if last is not None and last.image is image and last.time == time:
         frame = last
     else:
-        frame = _ChunkedFrame(image, time, chunk)
+        frame = ChunkedFrame(image, time, chunk)
         _LAST_FRAMES[id(image)] = frame
-    frame.read(_touched_chunks(nodes, frame.chunk))
+    frame.read(touched_chunks([node.bbox for node in nodes], frame.chunk))
     return frame
 
 
@@ -148,7 +75,7 @@ def _compute_features(
     Chunked images (zarr arrays) are read only in the chunks the nodes' bounding boxes touch,
     instead of whole frames; the features are the same.
     """
-    chunks = [_frame_chunks(image) for image in images]
+    chunks = [frame_chunks(image) for image in images]
     if all(c is not None for c in chunks):
         frames = _Channels(
             [

@@ -115,20 +115,6 @@ def test_compute_spatial_neighbors_empty_frame_warns(
         )
 
 
-def test_chunked_frame_gathers_the_voxels_of_a_frame() -> None:
-    from ultrack.core.linking.processing import _ChunkedFrame
-
-    rng = np.random.default_rng(0)
-    image = rng.random((2, 20, 30, 40)).astype(np.float16)
-    frame = _ChunkedFrame(image, 1, (8, 16, 16))
-    frame.read({(a, b, c) for a in range(3) for b in range(2) for c in range(3)})
-    inside = tuple(np.asarray(i) for i in ([1, 2, 7], [3, 4, 15], [0, 15, 9]))
-    across = tuple(rng.integers(0, n, 50) for n in image.shape[1:])
-    empty = tuple(np.array([], int) for _ in range(3))
-    for index in (inside, across, empty):
-        np.testing.assert_array_equal(frame[index], image[1][index])
-
-
 @pytest.mark.parametrize(
     "config_content",
     [
