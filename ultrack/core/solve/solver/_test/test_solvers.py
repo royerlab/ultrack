@@ -394,11 +394,12 @@ def _mip_rows(model) -> tuple:
 
 def _construct(tracker: SQLTracking, solver) -> None:
     """`SQLTracking.construct_model`'s steps with a given solver."""
-    tracker._add_nodes(solver=solver, index=0)
-    tracker._add_edges(solver=solver, index=0)
+    layout = tracker._compute_layout(0)
+    tracker._add_nodes(solver=solver, layout=layout)
+    tracker._add_edges(solver=solver, layout=layout)
     solver.set_standard_constraints()
-    tracker._add_overlap_constraints(solver=solver, index=0)
-    tracker._add_boundary_constraints(solver=solver, index=0)
+    tracker._add_overlap_constraints(solver=solver, layout=layout)
+    tracker._add_boundary_constraints(solver=solver, layout=layout)
 
 
 def test_gurobi_solver_builds_the_mip_solvers_model(
