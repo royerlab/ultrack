@@ -19,8 +19,12 @@ LOG = logging.getLogger(__name__)
 
 _BLOCKS = {"node": 0, "appear": 1, "disappear": 2, "division": 3}
 
-# python-mip's LP_Method values (TrackingConfig.method) as Gurobi's Method parameter
-_GUROBI_METHOD = {0: 3, 1: 1, 2: 0, 3: 2, 4: 2}
+# python-mip's LP_Method values (TrackingConfig.method) as Gurobi's Method parameter, but for
+# python-mip's default (0, Gurobi's concurrent root, Method 3): Method 3 is nondeterministic, its
+# solution depending on which of its threads finishes first, so on the machine's load (one of four
+# identical solves of a 25-frame window at once found a different solution, 0.01% lower, inside
+# the 0.1% gap). Gurobi's deterministic concurrent method (4) gives the same solution every time.
+_GUROBI_METHOD = {0: 4, 1: 1, 2: 0, 3: 2, 4: 2}
 
 
 @functools.lru_cache(maxsize=None)
@@ -385,7 +389,7 @@ class GurobiSolver(BaseSolver):
         model.setParam("IntFeasTol", 1e-6)
         model.setParam("FeasibilityTol", 1e-6)
         model.setParam("OptimalityTol", 1e-6)
-        model.setParam("Method", _GUROBI_METHOD.get(config.method, 3))
+        model.setParam("Method", _GUROBI_METHOD.get(config.method, 4))
         if config.method == 4:
             model.setParam("Crossover", 0)
         model.setParam("Seed", 0)
