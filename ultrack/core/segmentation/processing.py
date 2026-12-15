@@ -25,6 +25,7 @@ from ultrack.core.database import (
 )
 from ultrack.core.segmentation.hierarchy import create_hierarchies
 from ultrack.core.segmentation.node import Node
+from ultrack.core.segmentation.parallel import segment_frames
 from ultrack.utils.array import check_array_chunk
 from ultrack.utils.deprecation import rename_argument
 from ultrack.utils.multiprocessing import (
@@ -388,6 +389,23 @@ def _get_properties_names(
     return list(data_dict.keys())
 
 
+def _segment_in_parallel(
+    foreground: ArrayLike,
+    config: MainConfig,
+    batch_index: Optional[int],
+    properties: Optional[List[str]],
+) -> bool:
+    """Whether `segment` runs through `ultrack.core.segmentation.parallel`, which adds the same
+    nodes and overlaps: for 3D frames without edge noise or node properties, outside batch mode.
+    """
+    return (
+        foreground.ndim == 4
+        and config.segmentation_config.max_noise <= 0
+        and properties is None
+        and batch_index is None
+    )
+
+
 @rename_argument("detection", "foreground")
 @rename_argument("edge", "contours")
 def segment(
@@ -465,6 +483,17 @@ def segment(
                 ),
             }
         )
+
+    if _segment_in_parallel(foreground, config, batch_index, properties):
+        segment_frames(
+            foreground,
+            contours,
+            time_points,
+            config.segmentation_config,
+            config.data_config.database_path,
+            max_segments_per_time,
+        )
+        return
 
     with multiprocessing_sqlite_lock(config.data_config) as lock:
         process = _process(
