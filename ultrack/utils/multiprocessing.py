@@ -1,5 +1,7 @@
 import multiprocessing as mp
 import uuid
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Sequence
@@ -21,6 +23,16 @@ cloudpickle.Pickler.dumps, cloudpickle.Pickler.loads = (
     cloudpickle.loads,
 )
 mp.connection._ForkingPickler = cloudpickle.Pickler
+
+
+class WorkerDiedError(RuntimeError):
+    """A worker process died before returning its result, most often killed by the operating system for using more
+    memory than the machine (or the job) has."""
+
+
+def _call(payload: bytes, item: Any) -> Any:
+    """A worker's task: the cloudpickled function (often a closure) on one item."""
+    return cloudpickle.loads(payload)(item)
 
 
 def multiprocessing_apply(
@@ -46,14 +58,35 @@ def multiprocessing_apply(
     -------
     List[int]
         List of `func` outputs.
+
+    Raises
+    ------
+    WorkerDiedError
+        When a worker process dies (for example, killed for running out of memory). A `multiprocessing.Pool`
+        replaces a killed worker and waits forever for the item it held; this pool fails instead.
     """
     length = len(sequence)
-    if n_workers > 1 and length > 1:
-        ctx = mp.get_context("spawn")
-        with ctx.Pool(min(n_workers, length)) as pool:
-            return list(tqdm(pool.imap(func, sequence), desc=desc, total=length))
-    else:
+    if n_workers <= 1 or length <= 1:
         return [func(t) for t in tqdm(sequence, desc=desc)]
+
+    n_workers = min(n_workers, length)
+    payload = cloudpickle.dumps(func)
+    ctx = mp.get_context("spawn")
+    with ProcessPoolExecutor(n_workers, mp_context=ctx) as pool:
+        try:
+            return list(
+                tqdm(
+                    pool.map(_call, [payload] * length, sequence),
+                    desc=desc,
+                    total=length,
+                )
+            )
+        except BrokenProcessPool:
+            raise WorkerDiedError(
+                f"A worker process died during '{desc or 'multiprocessing_apply'}' "
+                f"({n_workers} workers), most likely killed for using more memory than available. "
+                "Reduce `n_workers` or give the job more memory."
+            ) from None
 
 
 @contextmanager
