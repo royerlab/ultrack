@@ -1,5 +1,6 @@
 import functools
 import logging
+import os
 import uuid
 from pathlib import Path
 from typing import Any, List, Literal, Optional
@@ -12,6 +13,7 @@ from skimage.util._map_array import ArrayMap
 
 from ultrack.config.config import TrackingConfig
 from ultrack.core.solve.solver.base_solver import BaseSolver
+from ultrack.core.solve.solver.pieces import solve_pieces
 from ultrack.utils.array import assert_same_length, make_array_writeable
 from ultrack.utils.constants import NO_PARENT
 
@@ -19,8 +21,12 @@ LOG = logging.getLogger(__name__)
 
 _BLOCKS = {"node": 0, "appear": 1, "disappear": 2, "division": 3}
 
-# python-mip's LP_Method values (TrackingConfig.method) as Gurobi's Method parameter
-_GUROBI_METHOD = {0: 3, 1: 1, 2: 0, 3: 2, 4: 2}
+# python-mip's LP_Method values (TrackingConfig.method) as Gurobi's Method parameter, but for
+# python-mip's default (0, Gurobi's concurrent root, Method 3): Method 3 is nondeterministic, its
+# solution depending on which of its threads finishes first, so on the machine's load (one of four
+# identical solves of a 25-frame window at once found a different solution, 0.01% lower, inside
+# the 0.1% gap). Gurobi's deterministic concurrent method (4) gives the same solution every time.
+_GUROBI_METHOD = {0: 4, 1: 1, 2: 0, 3: 2, 4: 2}
 
 
 @functools.lru_cache(maxsize=None)
@@ -369,7 +375,29 @@ class GurobiSolver(BaseSolver):
             np.concatenate(rhs),
         )
 
-    def _build(self) -> Any:
+    def _params(self) -> dict:
+        """The parameters python-mip sets for Gurobi (see `_GUROBI_METHOD` for the method)."""
+        config = self._config
+        params = {
+            "TimeLimit": config.time_limit,
+            "NodeLimit": float(2**30),
+            "SolutionLimit": 2**30,
+            "IntFeasTol": 1e-6,
+            "FeasibilityTol": 1e-6,
+            "OptimalityTol": 1e-6,
+            "Method": _GUROBI_METHOD.get(config.method, 4),
+            "Seed": 0,
+            "PoolSolutions": 10,
+            "MIPGap": config.solution_gap,
+            "MIPGapAbs": 1e-10,
+        }
+        if config.method == 4:
+            params["Crossover"] = 0
+        if config.n_threads >= 1:
+            params["Threads"] = config.n_threads
+        return params
+
+    def _build(self, matrix: Optional[tuple] = None) -> Any:
         """The model in Gurobi, with the parameters python-mip sets for it."""
         import gurobipy as gp
         from gurobipy import GRB
@@ -377,33 +405,27 @@ class GurobiSolver(BaseSolver):
         if self._edges_df is None:
             raise ValueError("Nodes and edges must be added before solving.")
 
-        config = self._config
         model = gp.Model()
-        model.setParam("TimeLimit", config.time_limit)
-        model.setParam("NodeLimit", float(2**30))
-        model.setParam("SolutionLimit", 2**30)
-        model.setParam("IntFeasTol", 1e-6)
-        model.setParam("FeasibilityTol", 1e-6)
-        model.setParam("OptimalityTol", 1e-6)
-        model.setParam("Method", _GUROBI_METHOD.get(config.method, 3))
-        if config.method == 4:
-            model.setParam("Crossover", 0)
-        model.setParam("Seed", 0)
-        model.setParam("PoolSolutions", 10)
-        model.setParam("MIPGap", config.solution_gap)
-        model.setParam("MIPGapAbs", 1e-10)
-        if config.n_threads >= 1:
-            model.setParam("Threads", config.n_threads)
+        for name, value in self._params().items():
+            model.setParam(name, value)
 
         objective = np.concatenate(self._objective)
         x = model.addMVar(len(objective), vtype=GRB.BINARY, obj=objective)
         model.ModelSense = GRB.MAXIMIZE
-        matrix, senses, rhs = self._matrix()
+        matrix, senses, rhs = self._matrix() if matrix is None else matrix
         if matrix.shape[0]:
             model.addMConstr(matrix, x, senses, rhs)
         model.update()
         self._built, self._var = model, x
         return model
+
+    def _cores(self) -> int:
+        """Gurobi's threads: `n_threads` when set, else the cores this process may use."""
+        if self._config.n_threads >= 1:
+            return self._config.n_threads
+        if hasattr(os, "sched_getaffinity"):
+            return len(os.sched_getaffinity(0))
+        return os.cpu_count() or 1
 
     @property
     def _model(self) -> Any:
@@ -412,7 +434,23 @@ class GurobiSolver(BaseSolver):
         return self._built if self._built is not None else self._build()
 
     def optimize(self) -> float:
-        """Optimizes the model."""
+        """Optimizes the model: as groups of its independent pieces solved at once
+        (`ultrack.core.solve.solver.pieces`) when it has more than one sizeable group, else
+        whole (as also when the model was built first, through `_model`)."""
+        if self._built is None:
+            if self._edges_df is None:
+                raise ValueError("Nodes and edges must be added before solving.")
+            matrix = self._matrix()
+            found = solve_pieces(
+                *matrix,
+                np.concatenate(self._objective),
+                self._params(),
+                self._cores(),
+            )
+            if found is not None:
+                self._status, self._x, objective = found
+                return objective
+            self._build(matrix)
         model = self._model
         model.optimize()
         self._status = model.Status

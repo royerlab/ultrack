@@ -1,3 +1,4 @@
+import importlib
 import multiprocessing as mp
 import os
 import uuid
@@ -47,6 +48,25 @@ def core_shares(n_workers: int) -> List[List[int]]:
     ]
 
 
+def prefer_openmp_in_workers() -> None:
+    """Processes started from here on use numba's OpenMP threading layer, unless
+    ``NUMBA_THREADING_LAYER`` is set or numba has no OpenMP.
+
+    numba's TBB layer, its first choice where TBB is installed, hangs a worker at exit on a node
+    without a GPU: its pool's unload waits for tasks that never finish (the hung workers also had
+    CUDA's driver thread, started by cupy, which zarr imports when it is installed), so the pool's
+    shutdown never returns. On a CPU-only node, segmentation hung in 4 runs of 4 on TBB and in
+    none of 4 on OpenMP. Spawned workers read the setting when they import numba.
+    """
+    if "NUMBA_THREADING_LAYER" in os.environ:
+        return
+    try:
+        importlib.import_module("numba.np.ufunc.omppool")
+    except ImportError:
+        return
+    os.environ["NUMBA_THREADING_LAYER"] = "omp"
+
+
 def _limit_numba_threads() -> None:
     """Numba's threads sized to the cores this process may use."""
     if hasattr(os, "sched_getaffinity"):
@@ -72,6 +92,7 @@ class PinnedWorkers:
     """
 
     def __init__(self, shares: Sequence[Sequence[int]]) -> None:
+        prefer_openmp_in_workers()
         ctx = mp.get_context("spawn")
         self._pools = [
             ProcessPoolExecutor(
@@ -104,8 +125,14 @@ class PinnedWorkers:
     def __exit__(self, exc_type, exc, tb) -> None:
         if exc_type is not None:
             self.terminate()
+        # every worker told to exit before any is waited for: a worker takes ~0.8 s to exit
+        # (interpreter finalization), so waiting pool by pool took 26 s for 32 workers, 1.4 s
+        # all at once
         for pool in self._pools:
-            pool.shutdown(wait=exc_type is None, cancel_futures=exc_type is not None)
+            pool.shutdown(wait=False, cancel_futures=exc_type is not None)
+        if exc_type is None:
+            for pool in self._pools:
+                pool.shutdown(wait=True)
 
     def terminate(self) -> None:
         """Kills every worker process."""

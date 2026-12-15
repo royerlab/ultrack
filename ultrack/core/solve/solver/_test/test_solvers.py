@@ -394,11 +394,12 @@ def _mip_rows(model) -> tuple:
 
 def _construct(tracker: SQLTracking, solver) -> None:
     """`SQLTracking.construct_model`'s steps with a given solver."""
-    tracker._add_nodes(solver=solver, index=0)
-    tracker._add_edges(solver=solver, index=0)
+    layout = tracker._compute_layout(0)
+    tracker._add_nodes(solver=solver, layout=layout)
+    tracker._add_edges(solver=solver, layout=layout)
     solver.set_standard_constraints()
-    tracker._add_overlap_constraints(solver=solver, index=0)
-    tracker._add_boundary_constraints(solver=solver, index=0)
+    tracker._add_overlap_constraints(solver=solver, layout=layout)
+    tracker._add_boundary_constraints(solver=solver, layout=layout)
 
 
 def test_gurobi_solver_builds_the_mip_solvers_model(
@@ -445,3 +446,50 @@ def test_gurobi_solver_finds_the_mip_solvers_solution(
     (mip_objective, mip_solution), (objective, solution) = solutions
     assert objective == pytest.approx(mip_objective)
     pd.testing.assert_frame_equal(solution, mip_solution)
+
+
+def test_pieces_are_packed_largest_first_onto_the_lightest_group() -> None:
+    from ultrack.core.solve.solver.pieces import groups
+
+    group, load = groups(np.array([1, 5, 3, 1, 2]), 2)
+    assert load.tolist() == [6, 6] and group.tolist() == [0, 0, 1, 1, 1]
+
+
+@pytest.mark.skipif(not gurobi_available(), reason="needs Gurobi")
+def test_a_model_solved_in_pieces_is_feasible_and_as_good_as_whole(
+    linked_database_mock_data: MainConfig,
+) -> None:
+    """Two copies of a model side by side, two independent pieces at least: solved as groups
+    of pieces, a solution meeting every row, its objective within the gap of the optimum.
+    """
+    import gurobipy as gp
+    import scipy.sparse as sp
+    from gurobipy import GRB
+
+    from ultrack.core.solve.solver.pieces import solve_pieces
+
+    config = linked_database_mock_data
+    solver = GurobiSolver(config.tracking_config)
+    _construct(SQLTracking(config), solver)
+    matrix, senses, rhs = solver._matrix()
+    objective = np.concatenate(solver._objective)
+    matrix = sp.block_diag([matrix, matrix], format="csr")
+    senses, rhs = np.concatenate([senses, senses]), np.concatenate([rhs, rhs])
+    objective = np.concatenate([objective, objective])
+
+    status, x, found = solve_pieces(
+        matrix, senses, rhs, objective, solver._params(), cores=2, min_threads=1
+    )
+    with gp.Model() as whole:
+        y = whole.addMVar(len(objective), vtype=GRB.BINARY, obj=objective)
+        whole.ModelSense = GRB.MAXIMIZE
+        whole.addMConstr(matrix, y, senses, rhs)
+        whole.setParam("MIPGap", 0)
+        whole.optimize()
+        best = whole.ObjVal
+
+    rows = matrix @ np.round(x) - rhs
+    assert status == GRB.OPTIMAL and found == pytest.approx(objective @ np.round(x))
+    assert np.all(np.abs(rows[senses == "="]) < 1e-6)
+    assert np.all(rows[senses == "<"] < 1e-6) and np.all(rows[senses == ">"] > -1e-6)
+    assert found >= best - config.tracking_config.solution_gap * abs(best) - 1e-9

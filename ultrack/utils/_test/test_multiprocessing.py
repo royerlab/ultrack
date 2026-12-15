@@ -67,3 +67,17 @@ def test_each_worker_runs_on_its_share_of_the_cores() -> None:
     seen = multiprocessing_apply(_affinity, list(range(4)), n_workers=2)
     shares = core_shares(2)
     assert seen == [shares[0], shares[0], shares[1], shares[1]]
+
+
+def test_workers_use_numbas_openmp_layer_unless_one_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ultrack.utils.multiprocessing import prefer_openmp_in_workers
+
+    pytest.importorskip("numba.np.ufunc.omppool")
+    monkeypatch.delenv("NUMBA_THREADING_LAYER", raising=False)
+    prefer_openmp_in_workers()
+    assert os.environ["NUMBA_THREADING_LAYER"] == "omp"
+    monkeypatch.setenv("NUMBA_THREADING_LAYER", "workqueue")
+    prefer_openmp_in_workers()
+    assert os.environ["NUMBA_THREADING_LAYER"] == "workqueue"

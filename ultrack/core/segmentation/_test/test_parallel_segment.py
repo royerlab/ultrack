@@ -1,18 +1,31 @@
+import pickle
 import sqlite3
+import threading
 from pathlib import Path
 
 import numpy as np
 import pytest
 import scipy.ndimage as ndi
+import sqlalchemy as sqla
 import zarr
+from sqlalchemy.orm import Session
 
 import ultrack.core.segmentation.processing as processing
 from ultrack import segment
 from ultrack.config.config import MainConfig
+from ultrack.core.database import Base, NodeDB
+from ultrack.core.segmentation.node import Node
+from ultrack.core.segmentation.parallel import (
+    _PLACEHOLDER,
+    _pickled,
+    _with_id,
+    segment_frames,
+)
 
 
-def _frames(seed: int, dtype: np.dtype, length: int = 3) -> tuple:
-    """Blobby foreground (with large components, to be split, and small ones, to be removed) and contours."""
+def _frames(seed: int, dtype: np.dtype, length: int = 3, chunks: tuple = ()) -> tuple:
+    """Blobby foreground (with large components, to be split, and small ones, to be removed) and
+    contours (chunked as `chunks`, whole frames by default)."""
     rng = np.random.default_rng(seed)
     shape = (length, 24, 48, 48)
     foreground = np.stack(
@@ -21,11 +34,14 @@ def _frames(seed: int, dtype: np.dtype, length: int = 3) -> tuple:
     foreground = (foreground - foreground.min()) / np.ptp(foreground)
     contours = np.stack([ndi.gaussian_gradient_magnitude(f, 1.0) for f in foreground])
     out = []
-    for array, kind in ((foreground, dtype), (contours, np.float32)):
+    for array, kind, chunk in (
+        (foreground, dtype, shape[1:]),
+        (contours, np.float32, chunks or shape[1:]),
+    ):
         z = zarr.create_array(
             store=zarr.storage.MemoryStore(),
             shape=shape,
-            chunks=(1, *shape[1:]),
+            chunks=(1, *chunk),
             dtype=kind,
         )
         z[:] = array.astype(kind)
@@ -58,12 +74,16 @@ def _config(folder: Path, n_workers: int, threshold: float) -> MainConfig:
     return config
 
 
-@pytest.mark.parametrize("n_workers", [1, 3])
+@pytest.mark.parametrize("n_workers,chunks", [(1, ()), (3, ()), (3, (8, 16, 16))])
 @pytest.mark.parametrize("dtype", [np.float16, np.float32])
 def test_parallel_segmentation_adds_the_rows_of_the_per_frame_one(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, n_workers: int, dtype: np.dtype
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    n_workers: int,
+    chunks: tuple,
+    dtype: np.dtype,
 ) -> None:
-    foreground, contours = _frames(0, dtype)
+    foreground, contours = _frames(0, dtype, chunks=chunks)
     threshold = (
         0.5003  # not a float16 value: float16 frames compare in float16, as NumPy does
     )
@@ -79,3 +99,49 @@ def test_parallel_segmentation_adds_the_rows_of_the_per_frame_one(
     expected, found = _rows(per_frame), _rows(parallel)
     assert len(expected[0]) > 10 and len(expected[1]) > 10
     assert found == expected
+
+
+@pytest.mark.parametrize("node_id", [7, 2**16, 1_000_123, 2**31 - 1, 2**31, 2**40])
+def test_a_node_pickled_with_a_placeholder_gets_the_bytes_of_its_id(
+    node_id: int,
+) -> None:
+    mask = np.ones((2, 3, 3), dtype=bool)
+    mask[0, 0, 0] = False
+    node = Node.from_mask(time=2, mask=mask, bbox=np.array([1, 2, 1, 3, 5, 4]))
+    data, at = _pickled(node)
+    assert at > 0 and data[at : at + 4] == _PLACEHOLDER.to_bytes(4, "little")
+
+    node.id = node_id
+    assert _with_id(data, at, node_id) == pickle.dumps(node)
+    assert pickle.loads(_with_id(data, at, node_id)).id == node_id
+
+
+@pytest.mark.parametrize("n_workers", [1, 3])
+def test_each_frame_is_inserted_holding_the_lock_before_its_callback(
+    tmp_path: Path, n_workers: int
+) -> None:
+    foreground, contours = _frames(1, np.float32, length=4)
+    config = _config(tmp_path / "db", n_workers, 0.5)
+    path = config.data_config.database_path
+    engine = sqla.create_engine(path)
+    Base.metadata.create_all(engine)
+    lock, seen = threading.Lock(), []
+
+    def inserted(time: int) -> None:
+        assert not lock.locked()  # released once the frame is in
+        with Session(engine) as session:
+            count = session.query(NodeDB).filter(NodeDB.t == time).count()
+        seen.append((time, count))
+
+    segment_frames(
+        foreground,
+        contours,
+        range(4),
+        config.segmentation_config,
+        path,
+        1_000_000,
+        inserted=inserted,
+        lock=lock,
+    )
+    assert sorted(t for t, _ in seen) == [0, 1, 2, 3]
+    assert all(count > 0 for _, count in seen)
