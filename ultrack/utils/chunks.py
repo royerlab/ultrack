@@ -77,12 +77,16 @@ class ChunkedFrame:
         out = np.empty(coords.shape[1], self.dtype)
         if not coords.shape[1]:
             return out
-        unique, which = np.unique(keys, axis=1, return_inverse=True)
-        which = which.ravel()
-        for u in range(unique.shape[1]):
-            sel = which == u
-            key = tuple(int(k) for k in unique[:, u])
-            local = coords[:, sel] - unique[:, u : u + 1] * self.chunk[:, None]
+        # one number per chunk, grouped by a 1-D stable sort (np.unique over columns took 3/4 of
+        # linking's time)
+        grid = -(-np.asarray(self.shape) // self.chunk)
+        flat = np.ravel_multi_index(tuple(keys), tuple(grid))
+        order = np.argsort(flat, kind="stable")
+        starts = np.flatnonzero(np.r_[True, np.diff(flat[order]) != 0])
+        for a, b in zip(starts, np.r_[starts[1:], len(order)]):
+            sel = order[a:b]
+            key = tuple(int(k) for k in keys[:, sel[0]])
+            local = coords[:, sel] - keys[:, sel[:1]] * self.chunk[:, None]
             out[sel] = self.chunks[key][tuple(local)]
         return out
 
